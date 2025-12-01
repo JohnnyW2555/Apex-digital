@@ -19,7 +19,7 @@ class Database:
         self.db_path = Path(db_path)
         self._connection: Optional[aiosqlite.Connection] = None
         self._wallet_lock = asyncio.Lock()
-        self.target_schema_version = 10
+        self.target_schema_version = 11
 
     async def connect(self) -> None:
         if self._connection is None:
@@ -90,6 +90,7 @@ class Database:
             8: ("ticket_counter_table", self._migration_v8),
             9: ("refunds_table", self._migration_v9),
             10: ("referrals_table", self._migration_v10),
+            11: ("permanent_messages_table", self._migration_v11),
         }
 
         for version in sorted(migrations.keys()):
@@ -2435,3 +2436,190 @@ class Database:
             (referrer_id,),
         )
         await self._connection.commit()
+
+    async def _migration_v11(self) -> None:
+        """Migration v11: Create permanent_messages table for setup command panels."""
+        if self._connection is None:
+            raise RuntimeError("Database connection not initialized.")
+
+        await self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS permanent_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT NOT NULL,
+                message_id INTEGER UNIQUE NOT NULL,
+                channel_id INTEGER NOT NULL,
+                guild_id INTEGER NOT NULL,
+                title TEXT,
+                description TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                created_by_staff_id INTEGER
+            )
+            """
+        )
+
+        await self._connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_permanent_messages_type_guild
+                ON permanent_messages(type, guild_id)
+            """
+        )
+
+        await self._connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_permanent_messages_channel
+                ON permanent_messages(channel_id)
+            """
+        )
+
+        await self._connection.commit()
+
+    async def deploy_panel(
+        self,
+        panel_type: str,
+        message_id: int,
+        channel_id: int,
+        guild_id: int,
+        title: str,
+        description: str,
+        created_by_staff_id: int,
+    ) -> int:
+        """Deploy a new panel to the database.
+        
+        Args:
+            panel_type: Type of panel (products/support/help/reviews)
+            message_id: Discord message ID
+            channel_id: Discord channel ID
+            guild_id: Discord guild ID
+            title: Panel title
+            description: Panel description
+            created_by_staff_id: Discord ID of staff member deploying
+            
+        Returns:
+            ID of the deployed panel
+        """
+        if self._connection is None:
+            raise RuntimeError("Database connection not initialized.")
+
+        cursor = await self._connection.execute(
+            """
+            INSERT INTO permanent_messages 
+            (type, message_id, channel_id, guild_id, title, description, created_by_staff_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (panel_type, message_id, channel_id, guild_id, title, description, created_by_staff_id),
+        )
+        await self._connection.commit()
+        return cursor.lastrowid
+
+    async def get_deployments(self, guild_id: int) -> list[dict]:
+        """Get all deployed panels for a guild.
+        
+        Args:
+            guild_id: Discord guild ID
+            
+        Returns:
+            List of deployment records
+        """
+        if self._connection is None:
+            raise RuntimeError("Database connection not initialized.")
+
+        cursor = await self._connection.execute(
+            """
+            SELECT id, type, message_id, channel_id, title, created_at, updated_at
+            FROM permanent_messages
+            WHERE guild_id = ?
+            ORDER BY type, created_at
+            """,
+            (guild_id,),
+        )
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def get_panel_by_type_and_channel(
+        self, panel_type: str, channel_id: int, guild_id: int
+    ) -> Optional[dict]:
+        """Find an existing panel by type and channel.
+        
+        Args:
+            panel_type: Type of panel
+            channel_id: Discord channel ID
+            guild_id: Discord guild ID
+            
+        Returns:
+            Panel record or None
+        """
+        if self._connection is None:
+            raise RuntimeError("Database connection not initialized.")
+
+        cursor = await self._connection.execute(
+            """
+            SELECT id, type, message_id, channel_id, guild_id, title, description, created_at, updated_at
+            FROM permanent_messages
+            WHERE type = ? AND channel_id = ? AND guild_id = ?
+            """,
+            (panel_type, channel_id, guild_id),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+    async def update_panel(self, panel_id: int, message_id: int) -> None:
+        """Update an existing panel's message ID.
+        
+        Args:
+            panel_id: Panel database ID
+            message_id: New Discord message ID
+        """
+        if self._connection is None:
+            raise RuntimeError("Database connection not initialized.")
+
+        await self._connection.execute(
+            """
+            UPDATE permanent_messages
+            SET message_id = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (message_id, panel_id),
+        )
+        await self._connection.commit()
+
+    async def remove_panel(self, panel_id: int) -> None:
+        """Remove a panel from the database.
+        
+        Args:
+            panel_id: Panel database ID
+        """
+        if self._connection is None:
+            raise RuntimeError("Database connection not initialized.")
+
+        await self._connection.execute(
+            "DELETE FROM permanent_messages WHERE id = ?",
+            (panel_id,),
+        )
+        await self._connection.commit()
+
+    async def find_panel(self, panel_type: str, guild_id: int) -> Optional[dict]:
+        """Find first panel of a specific type in a guild.
+        
+        Args:
+            panel_type: Type of panel
+            guild_id: Discord guild ID
+            
+        Returns:
+            Panel record or None
+        """
+        if self._connection is None:
+            raise RuntimeError("Database connection not initialized.")
+
+        cursor = await self._connection.execute(
+            """
+            SELECT id, type, message_id, channel_id, guild_id, title, description, created_at, updated_at
+            FROM permanent_messages
+            WHERE type = ? AND guild_id = ?
+            LIMIT 1
+            """,
+            (panel_type, guild_id),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
